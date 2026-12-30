@@ -50,7 +50,7 @@ jobs:
                 metrics: {receivers: [otlp], exporters: [file/metrics]}
         run: |
           out=$(mktemp -d)
-          image=$(awk '/^  image: otel\/opentelemetry-collector-contrib:/ {print $2}' k8s-deploy/manifests/egov-monitoring/opentelemetry-collector.yaml)
+          image=$(awk '/^  image: otel\/opentelemetry-collector-contrib:/ {sub(/\r$/, "", $2); print $2}' k8s-deploy/manifests/egov-monitoring/opentelemetry-collector.yaml)
           collector=$(docker run -d --rm --user "$(id -u):$(id -g)" -p 127.0.0.1:4317:4317 \
             -v "$out:/out" -e OTEL_CONFIG "$image" --config=env:OTEL_CONFIG)
           trap 'docker stop "$collector" >/dev/null' EXIT
@@ -73,6 +73,9 @@ jobs:
           done
           docker stop "$collector"
           trap - EXIT
+          wc -c "$out"/*.jsonl
+          jq -r '.resourceSpans[].scopeSpans[].spans[].name' "$out/traces.jsonl" | sort | uniq -c
+          jq -r '.resourceMetrics[].scopeMetrics[].metrics[].name' "$out/metrics.jsonl" | sort -u | grep -E '^http\.' || true
           jq -es '[.[].resourceSpans[].scopeSpans[].spans[] |
             select(.name == "GET /a/b/c/hello") | .attributes[] |
             select(.key == "http.response.status_code") | .value.intValue | tonumber] | unique == [200,500]' "$out/traces.jsonl"
