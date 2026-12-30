@@ -1,14 +1,9 @@
-name: EgovHello
+name: EgovHello packaged OTLP verification
 
 on:
+  workflow_dispatch:
   push:
-    paths:
-      - 'EgovHello/**'
-      - '.github/workflows/egovhello.yml'
-  pull_request:
-    paths:
-      - 'EgovHello/**'
-      - '.github/workflows/egovhello.yml'
+    branches: [verify/egovhello-otlp]
 
 permissions:
   contents: read
@@ -32,3 +27,55 @@ jobs:
           cache-dependency-path: EgovHello/pom.xml
       - name: Test and package EgovHello
         run: mvn -B -ntp -f EgovHello/pom.xml -DfailIfNoTests=true clean verify
+      - name: Check application telemetry with the deployment's collector version
+        env:
+          SPRING_PROFILES_ACTIVE: k8s
+          OTEL_EXPORTER_OTLP_ENDPOINT: http://127.0.0.1:4317
+          OTEL_METRIC_EXPORT_INTERVAL: '1000'
+          OTEL_BSP_SCHEDULE_DELAY: '500'
+          OTEL_BLRP_SCHEDULE_DELAY: '500'
+          OTEL_CONFIG: |
+            receivers:
+              otlp:
+                protocols:
+                  grpc: {endpoint: '0.0.0.0:4317'}
+            exporters:
+              file/traces: {path: /out/traces.jsonl}
+              file/logs: {path: /out/logs.jsonl}
+              file/metrics: {path: /out/metrics.jsonl}
+            service:
+              pipelines:
+                traces: {receivers: [otlp], exporters: [file/traces]}
+                logs: {receivers: [otlp], exporters: [file/logs]}
+                metrics: {receivers: [otlp], exporters: [file/metrics]}
+        run: |
+          out=$(mktemp -d)
+          image=$(awk '/^  image: otel\/opentelemetry-collector-contrib:/ {print $2}' k8s-deploy/manifests/egov-monitoring/opentelemetry-collector.yaml)
+          collector=$(docker run -d --rm --user "$(id -u):$(id -g)" -p 127.0.0.1:4317:4317 \
+            -v "$out:/out" -e OTEL_CONFIG "$image" --config=env:OTEL_CONFIG)
+          trap 'docker stop "$collector" >/dev/null' EXIT
+          for mode in false true; do
+            FORCE_ERROR="$mode" java -jar EgovHello/target/EgovHello-1.0.0.jar \
+              --server.address=127.0.0.1 --server.port=18080 > "$RUNNER_TEMP/app-$mode.log" 2>&1 &
+            app=$!
+            curl -fsS --retry 40 --retry-connrefused --retry-delay 1 \
+              http://127.0.0.1:18080/actuator/health -o /dev/null
+            code=$(curl -sS -w '%{http_code}' -o "$out/body" http://127.0.0.1:18080/a/b/c/hello)
+            if [[ $mode == true ]]; then
+              test "$code" = 500
+              jq -e '.status == 500 and .path == "/a/b/c/hello"' "$out/body"
+            else
+              test "$code" = 200
+              grep -Fx 'Hello from EgovFramework!' "$out/body"
+            fi
+            kill -TERM "$app"
+            wait "$app" || test "$?" = 143
+          done
+          docker stop "$collector"
+          trap - EXIT
+          jq -es '[.[].resourceSpans[].scopeSpans[].spans[] |
+            select(.name == "GET /a/b/c/hello") | .attributes[] |
+            select(.key == "http.response.status_code") | .value.intValue | tonumber] | unique == [200,500]' "$out/traces.jsonl"
+          jq -es '[.[].resourceLogs[].scopeLogs[].logRecords[].body.stringValue] |
+            contains(["Hello API called", "Forcing 500 error as configured"])' "$out/logs.jsonl"
+          jq -es 'any(.[].resourceMetrics[].scopeMetrics[].metrics[]; .name == "http.server.request.duration")' "$out/metrics.jsonl"
