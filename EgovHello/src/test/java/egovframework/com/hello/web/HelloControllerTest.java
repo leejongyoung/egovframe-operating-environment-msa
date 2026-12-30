@@ -1,22 +1,20 @@
 package egovframework.com.hello.web;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureRestTestClient;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.web.client.TestRestTemplate;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.web.servlet.client.RestTestClient;
 
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.boot.test.context.SpringBootTest.WebEnvironment.RANDOM_PORT;
 
 @SpringBootTest(webEnvironment = RANDOM_PORT, properties = {
         "otel.traces.exporter=none", "otel.metrics.exporter=none", "otel.logs.exporter=none"
 })
+@AutoConfigureRestTestClient
 @ActiveProfiles("k8s")
 @TestPropertySource(properties = "FORCE_ERROR=false")
 class HelloControllerTest {
@@ -24,11 +22,10 @@ class HelloControllerTest {
     private static final String PATH = "/a/b/c/hello";
 
     @Test
-    void returnsGreeting(@Autowired TestRestTemplate client) {
-        ResponseEntity<String> response = client.getForEntity(PATH, String.class);
-
-        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(response.getBody()).isEqualTo("Hello from EgovFramework!");
+    void returnsGreeting(@Autowired RestTestClient client) {
+        client.get().uri(PATH).exchange()
+                .expectStatus().isOk()
+                .expectBody(String.class).isEqualTo("Hello from EgovFramework!");
     }
 
     @Nested
@@ -36,12 +33,12 @@ class HelloControllerTest {
     class ForcedError {
 
         @Test
-        void returnsServerError(@Autowired TestRestTemplate client) {
-            ResponseEntity<JsonNode> response = client.getForEntity(PATH, JsonNode.class);
-
-            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
-            assertThat(response.getBody().path("status").asInt()).isEqualTo(500);
-            assertThat(response.getBody().path("path").asText()).isEqualTo(PATH);
+        void returnsServerError(@Autowired RestTestClient client) {
+            client.get().uri(PATH).exchange()
+                    .expectStatus().isEqualTo(500)
+                    .expectBody()
+                    .jsonPath("$.status").isEqualTo(500)
+                    .jsonPath("$.path").isEqualTo(PATH);
         }
     }
 }
